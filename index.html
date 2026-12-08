@@ -40,7 +40,7 @@
 <div id="ui">
   <div>
     <div class="bar">
-      <label class="btn">Choose video<input id="file" type="file" accept="video/*" hidden></label>
+      <label class="btn">Choose photo / video<input id="file" type="file" accept="video/*,image/*" hidden></label>
       <button id="t360" class="alt">360 Test</button>
       <button id="align" class="alt">Align</button>
       <select id="mode">
@@ -57,7 +57,7 @@
     <b>Setup</b><br>
     1. Tap <b>Align</b> and use Settings until the cross hairs sit exactly in the middle of each lens and the center line sits on the nose divider of your headset.<br>
     2. Tap <b>360 Test</b> to check head tracking (labels N, E, S, W).<br>
-    3. <b>Choose video</b>, then <b>VR</b>, and slide the phone in.<br>
+    3. <b>Choose photo / video</b>, then <b>VR</b>, and slide the phone in. 360 files wrap around you. Normal photos and videos hang in front of you like a big screen.<br>
     Insta360 footage: export as a regular 360 MP4 (not .insv). 4K or 5.7K plays best on a phone.
   </div>
 
@@ -131,7 +131,7 @@
     vec3 d = rot * ray;
     vec2 t; vec3 col = vec3(0.);
     if (mode < .5) {
-      float dist = 2.2, hw = 1.6, hh = 1.6 / aspect;
+      float dist = 2.2, hw = aspect >= 1. ? 1.6 : 1.6 * aspect, hh = aspect >= 1. ? 1.6 / aspect : 1.6;
       if (d.z < -0.001) {
         vec3 hit = d * (dist / -d.z);
         t = vec2(hit.x / hw, hit.y / hh) * .5;
@@ -214,6 +214,23 @@
   $('file').onchange = e => {
     const f = e.target.files[0]; if (!f) return;
     alignOn = false; $('align').classList.remove('on');
+    if ((f.type || '').startsWith('image/')) {
+      vid.pause();
+      const img = new Image();
+      img.onload = () => {
+        const w = img.naturalWidth, h = img.naturalHeight;
+        const lim = Math.min(MAXTEX, 8192), sc = Math.min(1, lim / Math.max(w, h));
+        const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(w * sc)); c.height = Math.max(1, Math.round(h * sc));
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        $('title').textContent = f.name + '  (' + w + 'x' + h + ')';
+        $('warn').textContent = '';
+        setMode(Math.abs(w / h - 2) < .05 ? 1 : 0);
+        startSource(c);
+      };
+      img.onerror = () => { $('warn').textContent = 'This photo could not be opened. Try a JPG or PNG.'; };
+      img.src = URL.createObjectURL(f);
+      return;
+    }
     vid.muted = false;
     vid.src = URL.createObjectURL(f);
     vid.onloadedmetadata = () => {
@@ -245,6 +262,7 @@
     vrOn = !vrOn; $('vr').classList.toggle('on', vrOn);
     if (vrOn) {
       await enableGyro();
+      setTimeout(recenter, 700);
       try { await document.documentElement.requestFullscreen(); } catch (e) {}
       try { await screen.orientation.lock('landscape'); } catch (e) {}
       try { navigator.wakeLock && await navigator.wakeLock.request('screen'); } catch (e) {}
@@ -267,10 +285,10 @@
     if (gyroOn) return;
     try {
       if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) {
-        const r = await DeviceOrientationEvent.requestPermission(); if (r !== 'granted') { $('warn').textContent = 'Motion access was denied.'; return; }
+        const r = await DeviceOrientationEvent.requestPermission(); if (r !== 'granted') { $('warn').textContent = 'Motion access was denied. Close this page completely, open it again, tap VR or Gyro, and tap Allow.'; return; }
       }
       if (!haveGyro) window.addEventListener('deviceorientation', e => { if (e.alpha == null) return; orient = e; haveGyro = true; }, true);
-      gyroOn = true; $('gyro').classList.add('on'); setTimeout(recenter, 400);
+      gyroOn = true; $('gyro').classList.add('on'); $('warn').textContent = ''; setTimeout(recenter, 400);
       setTimeout(() => { if (!haveGyro) $('warn').textContent = 'No motion data yet. If looking around does nothing, open this page in Safari, or drag with your finger.'; }, 2500);
     } catch (e) { console.warn(e); }
   }
@@ -335,7 +353,7 @@
     let aspect = 16 / 9, upload = false;
     if (hasSource) {
       if (source === vid) { if (vid.readyState >= 2) { aspect = (vid.videoWidth / vid.videoHeight) || 16 / 9; upload = true; } }
-      else { upload = testDirty || !source._up; source._up = true; }
+      else { aspect = (source.width / source.height) || 16 / 9; upload = testDirty || !source._up; source._up = true; }
       if (upload) { gl.bindTexture(gl.TEXTURE_2D, tex); try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, source); } catch (e) {} testDirty = false; }
     }
 
