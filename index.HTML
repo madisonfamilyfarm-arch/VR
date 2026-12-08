@@ -44,3 +44,323 @@
       <button id="t360" class="alt">360 Test</button>
       <button id="align" class="alt">Align</button>
       <select id="mode">
+        <option value="1">360 video (Insta360)</option>
+        <option value="2">360 3D (top/bottom)</option>
+        <option value="0">Flat screen (theater)</option>
+      </select>
+    </div>
+    <div id="title"></div>
+    <div id="warn"></div>
+  </div>
+
+  <div id="hint">
+    <b>Setup</b><br>
+    1. Tap <b>Align</b> and use Settings until the cross hairs sit exactly in the middle of each lens and the center line sits on the nose divider of your headset.<br>
+    2. Tap <b>360 Test</b> to check head tracking (labels N, E, S, W).<br>
+    3. <b>Choose video</b>, then <b>VR</b>, and slide the phone in.<br>
+    Insta360 footage: export as a regular 360 MP4 (not .insv). 4K or 5.7K plays best on a phone.
+  </div>
+
+  <div>
+    <div id="panel">
+      <div class="row"><span>Lens spacing</span><input id="s_sep" type="range" min="-0.2" max="0.2" step="0.002"><output></output></div>
+      <div class="row"><span>Up / down</span><input id="s_v" type="range" min="-0.3" max="0.3" step="0.002"><output></output></div>
+      <div class="row"><span>Distortion</span><input id="s_k1" type="range" min="0" max="0.8" step="0.01"><output></output></div>
+      <div class="row"><span>Edge bend</span><input id="s_k2" type="range" min="0" max="0.6" step="0.01"><output></output></div>
+      <div class="row"><span>Zoom (view)</span><input id="s_fov" type="range" min="60" max="120" step="1"><output></output></div>
+      <div class="row"><span>Eye gap (3D)</span><input id="s_gap" type="range" min="0" max="0.1" step="0.002"><output></output></div>
+      <div class="btns">
+        <button id="b_line" class="alt">Center line</button>
+        <button id="b_swap" class="alt">Swap eyes</button>
+        <button id="b_reset" class="alt">Reset</button>
+      </div>
+      <div style="font-size:12px;opacity:.7;margin-top:6px">Lens spacing: raise it if your lenses are farther apart than the middle of each half-screen. Settings are saved on this phone.</div>
+    </div>
+    <div class="bar">
+      <button id="play" class="alt">Play</button>
+      <input id="seek" type="range" min="0" max="1000" value="0">
+      <button id="vr">VR</button>
+      <button id="gyro" class="alt">Gyro</button>
+      <button id="center" class="alt">Recenter</button>
+      <button id="fs" class="alt">Full screen</button>
+      <button id="set" class="alt">Settings</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const canvas = $('gl'), ov = $('ov'), octx = ov.getContext('2d'), vid = $('vid'), ui = $('ui');
+  const gl = canvas.getContext('webgl', { antialias: false, alpha: false });
+  if (!gl) { document.body.innerHTML = '<p style="padding:20px">WebGL is not available on this device.</p>'; return; }
+  const MAXTEX = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+
+  // ---------- settings (saved) ----------
+  const DEF = { sep: -0.064, v: 0, k1: 0.22, k2: 0.08, fov: 92, gap: 0, line: true, swap: false };
+  let S = Object.assign({}, DEF);
+  try { Object.assign(S, JSON.parse(localStorage.getItem('vrv_settings') || '{}')); } catch (e) {}
+  const save = () => { try { localStorage.setItem('vrv_settings', JSON.stringify(S)); } catch (e) {} };
+  const sliders = { sep: 's_sep', v: 's_v', k1: 's_k1', k2: 's_k2', fov: 's_fov', gap: 's_gap' };
+  function syncUI() {
+    for (const k in sliders) { const el = $(sliders[k]); el.value = S[k]; el.nextElementSibling.textContent = (+S[k]).toFixed(k === 'fov' ? 0 : 3); }
+    $('b_line').classList.toggle('on', S.line); $('b_swap').classList.toggle('on', S.swap);
+  }
+  for (const k in sliders) $(sliders[k]).oninput = e => { S[k] = +e.target.value; syncUI(); save(); };
+  $('b_line').onclick = () => { S.line = !S.line; syncUI(); save(); };
+  $('b_swap').onclick = () => { S.swap = !S.swap; syncUI(); save(); };
+  $('b_reset').onclick = () => { S = Object.assign({}, DEF); syncUI(); save(); };
+  $('set').onclick = () => { $('panel').classList.toggle('open'); $('set').classList.toggle('on', $('panel').classList.contains('open')); };
+  syncUI();
+
+  // ---------- shader ----------
+  const VS = `attribute vec2 p; void main(){ gl_Position = vec4(p,0.,1.); }`;
+  const FS = `
+  precision highp float;
+  uniform sampler2D tex;
+  uniform vec2 origin, eyeSize, ctr;
+  uniform mat3 rot;
+  uniform float mode, eye, split, k1, k2, fov, aspect, gap;
+  const float PI = 3.14159265;
+  void main(){
+    vec2 uv = (gl_FragCoord.xy - origin) / eyeSize;
+    vec2 p = (uv - ctr) * 2.;
+    p.x *= eyeSize.x / eyeSize.y;
+    if (split > .5) { float r2 = dot(p, p); p *= 1. + k1 * r2 + k2 * r2 * r2; }
+    vec3 ray = normalize(vec3(p * tan(fov * .5), -1.));
+    vec3 d = rot * ray;
+    vec2 t; vec3 col = vec3(0.);
+    if (mode < .5) {
+      float dist = 2.2, hw = 1.6, hh = 1.6 / aspect;
+      if (d.z < -0.001) {
+        vec3 hit = d * (dist / -d.z);
+        t = vec2(hit.x / hw, hit.y / hh) * .5;
+        if (abs(t.x) < .5 && abs(t.y) < .5) col = texture2D(tex, vec2(t.x + .5, .5 - t.y)).rgb;
+        else col = vec3(.02, .025, .035) + .03 * smoothstep(-1., 1., d.y);
+      } else col = vec3(.02, .025, .035);
+    } else {
+      float lon = atan(d.x, -d.z), lat = asin(clamp(d.y, -1., 1.));
+      lon += (eye > .5 ? -gap : gap) * (mode > 1.5 ? 1. : 0.);
+      t = vec2(lon / (2. * PI) + .5, .5 - lat / PI);
+      t.x = fract(t.x);
+      if (mode > 1.5) t.y = t.y * .5 + (eye > .5 ? .5 : 0.);
+      col = texture2D(tex, t).rgb;
+    }
+    gl_FragColor = vec4(col, 1.);
+  }`;
+  function sh(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s)); return s; }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+  gl.linkProgram(prog); gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  const U = {}; ['origin','eyeSize','ctr','rot','mode','eye','split','k1','k2','fov','aspect','gap'].forEach(n => U[n] = gl.getUniformLocation(prog, n));
+  const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, 1, 1, 0, gl.RGB, gl.UNSIGNED_BYTE, new Uint8Array([20, 25, 35]));
+
+  // ---------- matrices ----------
+  const Rx = a => { const c = Math.cos(a), s = Math.sin(a); return [1,0,0, 0,c,-s, 0,s,c]; };
+  const Ry = a => { const c = Math.cos(a), s = Math.sin(a); return [c,0,s, 0,1,0, -s,0,c]; };
+  const Rz = a => { const c = Math.cos(a), s = Math.sin(a); return [c,-s,0, s,c,0, 0,0,1]; };
+  const mul = (A, B) => { const r = []; for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++)
+    r.push(A[i*3]*B[j] + A[i*3+1]*B[3+j] + A[i*3+2]*B[6+j]); return r; };
+  const T = M => [M[0],M[3],M[6], M[1],M[4],M[7], M[2],M[5],M[8]];
+  const D2R = Math.PI / 180;
+
+  // ---------- state ----------
+  let source = vid, hasSource = false, vrOn = false, gyroOn = false, haveGyro = false, alignOn = false;
+  let orient = null, yaw = 0, pitch = 0, yawZero = 0, lastR = [1,0,0,0,1,0,0,0,1], testDirty = false;
+
+  // 360 test pattern (equirectangular, 2:1)
+  const test = document.createElement('canvas'); test.width = 2048; test.height = 1024;
+  (function drawTest() {
+    const g = test.getContext('2d'), w = test.width, h = test.height;
+    const grad = g.createLinearGradient(0, 0, 0, h);
+    grad.addColorStop(0, '#2a3a6a'); grad.addColorStop(.5, '#6ab7ff'); grad.addColorStop(.5, '#3f7d4f'); grad.addColorStop(1, '#16301f');
+    g.fillStyle = grad; g.fillRect(0, 0, w, h);
+    g.lineWidth = 2; g.textAlign = 'center'; g.textBaseline = 'middle';
+    for (let lon = -180; lon < 180; lon += 15) {
+      const x = (lon / 360 + .5) * w, major = lon % 45 === 0;
+      g.strokeStyle = major ? 'rgba(255,255,255,.8)' : 'rgba(255,255,255,.3)';
+      g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke();
+    }
+    for (let lat = -75; lat <= 75; lat += 15) {
+      const y = (.5 - lat / 180) * h;
+      g.strokeStyle = lat === 0 ? '#ffd23f' : 'rgba(255,255,255,.3)'; g.lineWidth = lat === 0 ? 6 : 2;
+      g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke();
+    }
+    const names = { 0: 'FRONT  N', 90: 'RIGHT  E', 180: 'BACK  S', '-90': 'LEFT  W' };
+    for (const lon in names) {
+      const x = (+lon / 360 + .5) * w, col = { 0: '#ff5a5a', 90: '#ffd23f', 180: '#9b7bff', '-90': '#3fd2c7' }[lon];
+      g.fillStyle = col; g.fillRect(x - 110, h * .5 - 130, 220, 70);
+      g.fillStyle = '#000'; g.font = 'bold 40px system-ui'; g.fillText(names[lon], x, h * .5 - 95);
+      g.fillStyle = '#fff'; g.font = 'bold 34px system-ui'; g.fillText(lon + ' deg', x, h * .5 + 40);
+      if (+lon === 180) { g.fillText('180 deg', 0 + 70, h * .5 + 40); g.fillText('-180 deg', w - 70, h * .5 + 40); }
+    }
+    g.fillStyle = '#fff'; g.font = 'bold 44px system-ui';
+    for (let lon = -180; lon <= 180; lon += 90) { const x = (lon / 360 + .5) * w; g.fillText('UP', x, 70); g.fillText('DOWN', x, h - 70); }
+    for (let lon = -150; lon < 180; lon += 30) { if (lon % 90) { const x = (lon / 360 + .5) * w; g.font = '28px system-ui'; g.fillText(lon + '', x, h * .5 - 20); } }
+  })();
+
+  // ---------- controls ----------
+  function startSource(s) { source = s; hasSource = true; $('hint').style.display = 'none'; }
+  function setMode(m) { $('mode').value = m; }
+  $('file').onchange = e => {
+    const f = e.target.files[0]; if (!f) return;
+    alignOn = false; $('align').classList.remove('on');
+    vid.muted = false;
+    vid.src = URL.createObjectURL(f);
+    vid.onloadedmetadata = () => {
+      const w = vid.videoWidth, h = vid.videoHeight;
+      $('title').textContent = f.name + '  (' + w + 'x' + h + ')';
+      $('warn').textContent = Math.max(w, h) > MAXTEX ? 'This video is larger than your phone can show (' + MAXTEX + ' px). Export it smaller (4K or 5.7K).' : '';
+      const r = w / h;
+      if (Math.abs(r - 2) < .05) setMode(1); else if (Math.abs(r - 1) < .05) setMode(2); else setMode(0);
+    };
+    vid.onerror = () => { $('warn').textContent = 'This video could not be played. Export from Insta360 as MP4 (H.264 or H.265).'; };
+    vid.play().catch(() => {});
+    startSource(vid);
+  };
+  $('t360').onclick = () => { vid.pause(); startSource(test); setMode(1); $('title').textContent = '360 test pattern: front is red'; };
+  $('align').onclick = () => {
+    alignOn = !alignOn; $('align').classList.toggle('on', alignOn);
+    if (alignOn) { if (!hasSource) { startSource(test); setMode(1); } vrOn = true; $('vr').classList.add('on'); $('panel').classList.add('open'); $('set').classList.add('on'); }
+    else { vrOn = false; $('vr').classList.remove('on'); }
+  };
+  $('play').onclick = () => { if (source !== vid) return; vid.paused ? vid.play() : vid.pause(); };
+  vid.onplay = () => $('play').textContent = 'Pause';
+  vid.onpause = () => $('play').textContent = 'Play';
+  const seek = $('seek');
+  vid.ontimeupdate = () => { if (vid.duration && !seek.dragging) seek.value = vid.currentTime / vid.duration * 1000; };
+  seek.oninput = () => { seek.dragging = true; if (vid.duration) vid.currentTime = seek.value / 1000 * vid.duration; };
+  seek.onchange = () => { seek.dragging = false; };
+
+  $('vr').onclick = async () => {
+    vrOn = !vrOn; $('vr').classList.toggle('on', vrOn);
+    if (vrOn) {
+      await enableGyro();
+      try { await document.documentElement.requestFullscreen(); } catch (e) {}
+      try { await screen.orientation.lock('landscape'); } catch (e) {}
+      try { navigator.wakeLock && await navigator.wakeLock.request('screen'); } catch (e) {}
+      if (!alignOn) { $('panel').classList.remove('open'); $('set').classList.remove('on'); ui.classList.add('hidden'); }
+    } else { alignOn = false; $('align').classList.remove('on'); }
+  };
+  $('center').onclick = recenter;
+  $('fs').onclick = async () => {
+    const d = document, el = d.documentElement;
+    try {
+      if (d.fullscreenElement || d.webkitFullscreenElement) { (d.exitFullscreen || d.webkitExitFullscreen).call(d); return; }
+      const req = el.requestFullscreen || el.webkitRequestFullscreen;
+      if (req) { await req.call(el); $('warn').textContent = ''; return; }
+    } catch (e) {}
+    ui.classList.add('hidden');
+  };
+  $('gyro').onclick = async () => { gyroOn ? (gyroOn = false) : await enableGyro(); $('gyro').classList.toggle('on', gyroOn); };
+
+  async function enableGyro() {
+    if (gyroOn) return;
+    try {
+      if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) {
+        const r = await DeviceOrientationEvent.requestPermission(); if (r !== 'granted') { $('warn').textContent = 'Motion access was denied.'; return; }
+      }
+      if (!haveGyro) window.addEventListener('deviceorientation', e => { if (e.alpha == null) return; orient = e; haveGyro = true; }, true);
+      gyroOn = true; $('gyro').classList.add('on'); setTimeout(recenter, 400);
+      setTimeout(() => { if (!haveGyro) $('warn').textContent = 'No motion data yet. If looking around does nothing, open this page in Safari, or drag with your finger.'; }, 2500);
+    } catch (e) { console.warn(e); }
+  }
+  function recenter() { yaw = 0; const f = [-lastR[2], -lastR[5], -lastR[8]]; yawZero = Math.atan2(f[0], -f[2]); }
+
+  let down = null;
+  canvas.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY, moved: false }; canvas.setPointerCapture(e.pointerId); });
+  canvas.addEventListener('pointermove', e => {
+    if (!down) return;
+    const dx = e.clientX - down.x, dy = e.clientY - down.y;
+    if (Math.abs(dx) + Math.abs(dy) > 4) down.moved = true;
+    down.x = e.clientX; down.y = e.clientY;
+    yaw -= dx * 0.004;
+    if (!gyroOn) pitch = Math.max(-1.5, Math.min(1.5, pitch - dy * 0.004));
+  });
+  canvas.addEventListener('pointerup', () => { if (down && !down.moved) ui.classList.toggle('hidden'); down = null; });
+  document.addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); $('play').click(); } if (e.key === 'v') $('vr').click(); });
+
+  // ---------- render ----------
+  function currentRotation() {
+    if (gyroOn && orient) {
+      const so = (screen.orientation ? screen.orientation.angle : (window.orientation || 0)) * D2R;
+      let R = mul(Ry(orient.alpha * D2R), mul(Rx(orient.beta * D2R), Rz(-orient.gamma * D2R)));
+      R = mul(R, Rx(-Math.PI / 2)); R = mul(R, Rz(-so));
+      lastR = R; return mul(Ry(yaw - yawZero), R);
+    }
+    lastR = mul(Ry(yaw), Rx(pitch)); return lastR;
+  }
+
+  function drawOverlay(W, H, ew, dpr) {
+    if (ov.width !== W || ov.height !== H) { ov.width = W; ov.height = H; }
+    octx.clearRect(0, 0, W, H);
+    if (!vrOn) return;
+    const lw = Math.max(2, dpr * 1.5);
+    const cxs = [ew * (.5 - S.sep), ew + ew * (.5 + S.sep)], cy = H * (.5 - S.v);
+    if (alignOn) {
+      octx.lineWidth = lw;
+      cxs.forEach((cx, i) => {
+        octx.strokeStyle = 'rgba(0,255,120,.95)';
+        [.25, .5, .75, 1].forEach(f => { octx.beginPath(); octx.arc(cx, cy, f * H / 2 * .95, 0, 7); octx.stroke(); });
+        octx.beginPath(); octx.moveTo(cx - H * .2, cy); octx.lineTo(cx + H * .2, cy); octx.moveTo(cx, cy - H * .2); octx.lineTo(cx, cy + H * .2); octx.stroke();
+        octx.fillStyle = '#fff'; octx.font = 'bold ' + 22 * dpr + 'px system-ui'; octx.textAlign = 'center';
+        octx.fillText(i ? 'R' : 'L', cx, cy - H * .22);
+      });
+      octx.strokeStyle = 'rgba(255,255,255,.5)'; octx.setLineDash([10 * dpr, 10 * dpr]);
+      octx.beginPath(); octx.rect(1, 1, ew - 2, H - 2); octx.rect(ew + 1, 1, ew - 2, H - 2); octx.stroke(); octx.setLineDash([]);
+    }
+    if (S.line) {
+      octx.strokeStyle = '#ff3b3b'; octx.lineWidth = lw * 1.5;
+      octx.beginPath(); octx.moveTo(ew, 0); octx.lineTo(ew, H); octx.stroke();
+      octx.fillStyle = '#ff3b3b'; const a = 26 * dpr;
+      octx.beginPath(); octx.moveTo(ew - a, H); octx.lineTo(ew + a, H); octx.lineTo(ew, H - a * 1.6); octx.fill();
+    }
+  }
+
+  function frame() {
+    requestAnimationFrame(frame);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const W = Math.round(innerWidth * dpr), H = Math.round(innerHeight * dpr);
+    if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; testDirty = true; }
+
+    let aspect = 16 / 9, upload = false;
+    if (hasSource) {
+      if (source === vid) { if (vid.readyState >= 2) { aspect = (vid.videoWidth / vid.videoHeight) || 16 / 9; upload = true; } }
+      else { upload = testDirty || !source._up; source._up = true; }
+      if (upload) { gl.bindTexture(gl.TEXTURE_2D, tex); try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, source); } catch (e) {} testDirty = false; }
+    }
+
+    const R = T(currentRotation());
+    gl.uniformMatrix3fv(U.rot, false, new Float32Array(R));
+    gl.uniform1f(U.mode, +$('mode').value);
+    gl.uniform1f(U.split, vrOn ? 1 : 0);
+    gl.uniform1f(U.k1, S.k1); gl.uniform1f(U.k2, S.k2); gl.uniform1f(U.gap, S.gap);
+    gl.uniform1f(U.aspect, aspect);
+    gl.uniform1f(U.fov, (vrOn ? S.fov : 80) * D2R);
+    gl.disable(gl.SCISSOR_TEST); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); gl.enable(gl.SCISSOR_TEST);
+
+    const eyes = vrOn ? 2 : 1, ew = Math.floor(W / eyes);
+    for (let i = 0; i < eyes; i++) {
+      gl.viewport(i * ew, 0, ew, H); gl.scissor(i * ew, 0, ew, H);
+      gl.uniform2f(U.origin, i * ew, 0); gl.uniform2f(U.eyeSize, ew, H);
+      const cx = vrOn ? (i === 0 ? .5 - S.sep : .5 + S.sep) : .5, cy = vrOn ? .5 + S.v : .5;
+      gl.uniform2f(U.ctr, cx, cy);
+      gl.uniform1f(U.eye, (S.swap ? 1 - i : i));
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+    drawOverlay(W, H, Math.floor(W / 2), dpr);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
